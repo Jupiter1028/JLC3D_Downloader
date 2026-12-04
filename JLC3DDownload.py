@@ -34,6 +34,7 @@ import threading
 import time
 import traceback
 import webbrowser
+import zipfile
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -50,7 +51,7 @@ except ImportError:  # 缺少依赖时由 main() 给出友好提示
 # 常量
 # =====================================================
 APP_NAME = "JLC3D-Downloader"
-VERSION = "2.2.1"
+VERSION = "2.2.2"
 REPO_URL = "https://github.com/Jupiter1028/JLC3D_Downloader"
 AUTHOR = "Jupiter"
 
@@ -648,6 +649,7 @@ class ReleaseInfo:
     asset_size: int
     sha256: str | None
     page_url: str
+    asset_kind: str = "exe"
 
 
 def parse_version(value):
@@ -685,6 +687,42 @@ def should_notify_update(info, current, state, manual):
     return str(state.get("skipped_version") or "") != info.tag
 
 
+def select_asset(assets):
+    """优先选择 zip（浏览器不会拦截 exe 下载），没有 zip 时退回 exe。"""
+    zip_assets = [item for item in assets if str(item.get("name", "")).lower().endswith(".zip")]
+    exe_assets = [item for item in assets if str(item.get("name", "")).lower().endswith(".exe")]
+    if zip_assets:
+        preferred = [item for item in zip_assets if "win64" in str(item.get("name", "")).lower()]
+        return (preferred or zip_assets)[0], "zip"
+    if exe_assets:
+        preferred = [item for item in exe_assets
+                     if re.search(r"win64\.exe$", str(item.get("name", "")), re.I)]
+        return (preferred or exe_assets)[0], "exe"
+    raise JlcError("最新版本没有可下载的更新包")
+
+
+def extract_update(archive, target):
+    """从更新 zip 中取出唯一的 exe；只按条目读取，避免路径穿越。"""
+    target = Path(target)
+    try:
+        with zipfile.ZipFile(archive) as bundle:
+            members = [name for name in bundle.namelist()
+                       if name.lower().endswith(".exe") and not name.endswith("/")]
+            if len(members) != 1:
+                raise JlcError("更新包内容异常（应包含且只包含一个 exe）")
+            entry = bundle.getinfo(members[0])
+            if not 0 < entry.file_size <= 200 * 1024 * 1024:
+                raise JlcError("更新包中的 exe 大小异常")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with bundle.open(entry) as source, open(target, "wb") as destination:
+                shutil.copyfileobj(source, destination, 1024 * 1024)
+    except zipfile.BadZipFile as exc:
+        raise JlcError("更新包不是有效的 zip 文件") from exc
+    if target.stat().st_size != entry.file_size:
+        raise JlcError("解压后的 exe 大小不一致")
+    return target
+
+
 def fetch_latest_release():
     """读取 GitHub 最新 Release；没有发布时返回 None。"""
     if requests is None:
@@ -717,11 +755,7 @@ def fetch_latest_release():
     if not version:
         raise JlcError(f"无法识别版本号：{tag}")
     assets = data.get("assets") or []
-    candidates = [item for item in assets if str(item.get("name", "")).lower().endswith(".exe")]
-    if not candidates:
-        raise JlcError("最新版本没有可下载的 exe 附件")
-    preferred = [item for item in candidates if re.search(r"win64\.exe$", str(item.get("name", "")), re.I)]
-    asset = (preferred or candidates)[0]
+    asset, asset_kind = select_asset(assets)
 
     sha256 = None
     digest = asset.get("digest")
@@ -742,48 +776,62 @@ def fetch_latest_release():
         asset_size=int(asset.get("size") or 0),
         sha256=sha256,
         page_url=str(data.get("html_url") or (REPO_URL + "/releases")),
+        asset_kind=asset_kind,
     )
 
 
 def download_release(info, target, on_progress=None, cancelled=None):
-    """下载更新包并校验大小 / SHA256；失败时删除临时文件。"""
+    """下载更新包（zip 或 exe）并校验大小 / SHA256；zip 会解压出 exe。"""
     cancelled = cancelled or threading.Event()
     target = Path(target)
     target.parent.mkdir(parents=True, exist_ok=True)
+    archive = target if info.asset_kind != "zip" else target.with_name(target.name + ".zip")
     hasher = hashlib.sha256()
     received = 0
     try:
-        with requests.get(info.asset_url, stream=True, timeout=(CONNECT_TIMEOUT, 60),
-                          headers={"User-Agent": USER_AGENT}) as response:
-            if response.status_code >= 400:
-                raise JlcError(f"下载更新失败：HTTP {response.status_code}")
-            total = info.asset_size or int(response.headers.get("Content-Length") or 0)
-            with open(target, "wb") as stream:
-                for chunk in response.iter_content(DOWNLOAD_CHUNK):
-                    if cancelled.is_set():
-                        raise Cancelled()
-                    if not chunk:
-                        continue
-                    stream.write(chunk)
-                    hasher.update(chunk)
-                    received += len(chunk)
-                    if received > 200 * 1024 * 1024:
-                        raise JlcError("更新文件异常（超过 200 MB）")
-                    if on_progress is not None:
-                        on_progress(received, total)
+        try:
+            with requests.get(info.asset_url, stream=True, timeout=(CONNECT_TIMEOUT, 60),
+                              headers={"User-Agent": USER_AGENT}) as response:
+                if response.status_code >= 400:
+                    raise JlcError(f"下载更新失败：HTTP {response.status_code}")
+                total = info.asset_size or int(response.headers.get("Content-Length") or 0)
+                with open(archive, "wb") as stream:
+                    for chunk in response.iter_content(DOWNLOAD_CHUNK):
+                        if cancelled.is_set():
+                            raise Cancelled()
+                        if not chunk:
+                            continue
+                        stream.write(chunk)
+                        hasher.update(chunk)
+                        received += len(chunk)
+                        if received > 200 * 1024 * 1024:
+                            raise JlcError("更新文件异常（超过 200 MB）")
+                        if on_progress is not None:
+                            on_progress(received, total)
+        except requests.RequestException as exc:
+            raise JlcError(f"下载更新失败：{JlcClient._describe(exc)}") from exc
+
         if info.asset_size and received != info.asset_size:
             raise JlcError(f"更新包大小不一致（{received}/{info.asset_size} 字节）")
         if info.sha256 and hasher.hexdigest().lower() != info.sha256:
             raise JlcError("更新包校验失败（SHA256 不匹配）")
-        return target
-    except requests.RequestException as exc:
-        raise JlcError(f"下载更新失败：{JlcClient._describe(exc)}") from exc
+
+        if info.asset_kind == "zip":
+            return extract_update(archive, target)
+        return archive
     except Exception:
-        try:
-            target.unlink()
-        except OSError:
-            pass
+        for path in (archive, target):
+            try:
+                path.unlink()
+            except OSError:
+                pass
         raise
+    finally:
+        if info.asset_kind == "zip":
+            try:
+                archive.unlink()
+            except OSError:
+                pass
 
 
 def apply_update(new_file):

@@ -8,6 +8,7 @@ import tempfile
 import threading
 import time
 import unittest
+import zipfile
 from pathlib import Path
 from unittest import mock
 
@@ -189,6 +190,52 @@ class UpdateTests(unittest.TestCase):
                                 asset_name="", asset_url="", asset_size=0, sha256=None, page_url="")
         self.assertFalse(app.should_notify_update(same, current, {}, manual=True))
         self.assertFalse(app.should_notify_update(older, current, {}, manual=True))
+
+
+class UpdateArchiveTests(unittest.TestCase):
+    def test_prefers_zip_asset(self):
+        assets = [
+            {"name": "JLC3D-Downloader-v1-win64.exe"},
+            {"name": "JLC3D-Downloader-v1-win64.zip"},
+        ]
+        asset, kind = app.select_asset(assets)
+        self.assertEqual(kind, "zip")
+        self.assertTrue(asset["name"].endswith(".zip"))
+
+    def test_falls_back_to_exe_asset(self):
+        asset, kind = app.select_asset([{"name": "JLC3D-Downloader-v1-win64.exe"}])
+        self.assertEqual(kind, "exe")
+        self.assertTrue(asset["name"].endswith(".exe"))
+
+    def test_extract_update(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            archive = tmp / "update.zip"
+            payload = b"MZ" + b"x" * 4096
+            with zipfile.ZipFile(archive, "w") as bundle:
+                bundle.writestr("JLC3D-Downloader.exe", payload)
+            target = app.extract_update(archive, tmp / "out" / "app.exe")
+            self.assertEqual(target.read_bytes(), payload)
+
+    def test_extract_ignores_member_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            archive = tmp / "update.zip"
+            payload = b"MZ" + b"y" * 1024
+            with zipfile.ZipFile(archive, "w") as bundle:
+                bundle.writestr("../../evil.exe", payload)
+            target = app.extract_update(archive, tmp / "app.exe")
+            self.assertEqual(target.read_bytes(), payload)
+            self.assertFalse((tmp.parent / "evil.exe").exists())
+
+    def test_extract_rejects_multiple_exe(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = Path(tmp) / "update.zip"
+            with zipfile.ZipFile(archive, "w") as bundle:
+                bundle.writestr("a.exe", b"a")
+                bundle.writestr("b.exe", b"b")
+            with self.assertRaises(app.JlcError):
+                app.extract_update(archive, Path(tmp) / "app.exe")
 
 
 if __name__ == "__main__":

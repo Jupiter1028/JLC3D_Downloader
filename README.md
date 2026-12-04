@@ -4,14 +4,14 @@
 
 ![界面截图](docs/screenshot.png)
 
-当前版本 **2.2.1**：重写了网络层与下载流程，直接读取官方元件接口里的 3D 模型关联，请求更少、更稳定；界面改为大标题栏 + 卡片式布局；新增「帮助 → 使用说明」与自动更新。
+当前版本 **2.2.2**：重写了网络层与下载流程，直接读取官方元件接口里的 3D 模型关联，请求更少、更稳定；界面改为大标题栏 + 卡片式布局；新增「帮助 → 使用说明」与自动更新。
 
 ## 下载
 
-- **普通用户**：从 [Releases](https://github.com/Jupiter1028/JLC3D_Downloader/releases/latest) 下载 `JLC3D-Downloader-*-win64.exe`，双击即可运行，无需安装 Python。之后可在软件内自动更新。
+- **普通用户**：从 [Releases](https://github.com/Jupiter1028/JLC3D_Downloader/releases/latest) 下载 `JLC3D-Downloader-*-win64.zip`，解压后运行其中的 exe，无需安装 Python。之后可在软件内自动更新。
 - **开发者**：克隆仓库后按下方「安装与运行」从源码启动。
 
-> 仓库只保留源码与图标资源，可执行文件统一放在 Releases 附件中，避免仓库体积随版本膨胀。
+> 浏览器和安全软件经常会拦截 exe 直链下载，所以 Release 同时提供 zip 包（推荐）和 exe；被拦截时请改用 zip。仓库只保留源码与图标资源，可执行文件统一放在 Releases 附件中。
 
 ## 功能
 
@@ -26,6 +26,7 @@
 - 出错时给出可读原因，并把详细诊断写入日志文件
 - 应用内「使用说明」（F1）、自定义图标、悬停反馈与快捷键
 - 自动检查更新：每天一次（菜单栏「检查更新」可手动触发），支持跳过版本，更新后自动打开说明
+- Release 同时提供 zip 与 exe，自动更新优先使用 zip，避免浏览器/安全软件拦截 exe
 
 ## 环境要求
 
@@ -119,6 +120,7 @@ python -m unittest discover -s tests -v
 | 写入失败 / 文件被占用 | 目标文件被其他程序打开，关闭后重试 |
 | 无法连接服务器 | 检查网络或系统代理；程序会使用 `HTTP(S)_PROXY` 环境变量 |
 | 自动更新失败 | 程序目录没有写入权限（如 Program Files），请从 Releases 手动下载；或关闭占用文件的程序后重试 |
+| 浏览器提示 exe 有风险 / 拒绝下载 | 下载 Release 中的 zip 包，解压后运行；exe 直链容易被浏览器或安全软件拦截 |
 
 遇到无法自行解决的问题时，请附上 `%LOCALAPPDATA%\JLC3D-Downloader\app.log` 反馈。
 
@@ -129,6 +131,12 @@ python -m unittest discover -s tests -v
 - 接口为公开接口，若官方调整，程序可能失效，请关注项目更新。
 
 ## 版本记录
+
+### 2.2.2
+
+- Release 改为同时提供 zip 与 exe，避免浏览器/安全软件拦截 exe 下载
+- 自动更新优先下载 zip，并安全解压出 exe（校验 SHA256，只读取单一 exe 条目，防止路径穿越）
+- 兼容旧版只提供 exe 的 Release
 
 ### 2.2.1
 

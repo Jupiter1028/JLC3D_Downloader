@@ -33,11 +33,15 @@ jobs:
           --add-data "assets;assets"
           JLC3DDownload.py
 
-      - name: Rename artifact
-        run: Move-Item "dist/JLC3D-Downloader.exe" "dist/JLC3D-Downloader-${{ github.ref_name }}-win64.exe"
+      - name: Package artifacts
+        run: |
+          Move-Item "dist/JLC3D-Downloader.exe" "dist/JLC3D-Downloader-${{ github.ref_name }}-win64.exe"
+          Compress-Archive -Path "dist/JLC3D-Downloader-${{ github.ref_name }}-win64.exe" -DestinationPath "dist/JLC3D-Downloader-${{ github.ref_name }}-win64.zip"
 
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/JLC3D-Downloader-*-win64.exe
+          files: |
+            dist/JLC3D-Downloader-*-win64.exe
+            dist/JLC3D-Downloader-*-win64.zip
           generate_release_notes: true
