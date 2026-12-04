@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import configparser
 import ctypes
+import hashlib
 import json
 import os
 import queue
@@ -49,7 +50,7 @@ except ImportError:  # 缺少依赖时由 main() 给出友好提示
 # 常量
 # =====================================================
 APP_NAME = "JLC3D-Downloader"
-VERSION = "2.1.1"
+VERSION = "2.2.0"
 REPO_URL = "https://github.com/Jupiter1028/JLC3D_Downloader"
 AUTHOR = "Jupiter"
 
@@ -88,6 +89,12 @@ PRO_API = "https://pro.lceda.cn/api"
 WAF_MESSAGE = "请求被嘉立创风控拦截（HTTP 418）。请稍后重试；若持续出现，请把日志反馈给作者。"
 CODE_PATTERN = re.compile(r"^C\d{1,10}$")
 MODEL_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+
+# 自动更新
+UPDATE_API = "https://api.github.com/repos/Jupiter1028/JLC3D_Downloader/releases/latest"
+UPDATE_DIR = APP_DIR / "update"
+UPDATE_STATE_FILE = APP_DIR / "update.json"
+UPDATE_CHECK_INTERVAL = 24 * 3600
 
 # 64x64 应用图标（PNG base64）：assets 目录缺失时也能显示窗口图标
 EMBEDDED_ICON_PNG = (
@@ -628,6 +635,201 @@ class JlcClient:
 
 
 # =====================================================
+# 自动更新（GitHub Releases）
+# =====================================================
+@dataclass
+class ReleaseInfo:
+    version: tuple
+    tag: str
+    title: str
+    notes: str
+    asset_name: str
+    asset_url: str
+    asset_size: int
+    sha256: str | None
+    page_url: str
+
+
+def parse_version(value):
+    match = re.search(r"(\d+)\.(\d+)\.(\d+)", value or "")
+    return tuple(int(part) for part in match.groups()) if match else None
+
+
+def format_version(version):
+    return ".".join(str(part) for part in version) if version else "?"
+
+
+def load_update_state():
+    try:
+        return json.loads(UPDATE_STATE_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def save_update_state(**values):
+    try:
+        UPDATE_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        state = load_update_state()
+        state.update(values)
+        UPDATE_STATE_FILE.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+    except OSError as exc:
+        log_event("WARNING", f"写入更新状态失败：{exc}")
+
+
+def fetch_latest_release():
+    """读取 GitHub 最新 Release；没有发布时返回 None。"""
+    if requests is None:
+        raise JlcError("缺少 requests 依赖")
+    try:
+        response = requests.get(
+            UPDATE_API,
+            headers={"User-Agent": USER_AGENT, "Accept": "application/vnd.github+json"},
+            timeout=(CONNECT_TIMEOUT, 20),
+        )
+    except requests.RequestException as exc:
+        raise JlcError(f"检查更新失败：{JlcClient._describe(exc)}") from exc
+
+    try:
+        if response.status_code == 404:
+            return None
+        if response.status_code == 403 and response.headers.get("X-RateLimit-Remaining") == "0":
+            raise JlcError("GitHub 接口访问过于频繁，请稍后再试")
+        if response.status_code >= 400:
+            raise JlcError(f"GitHub 返回 HTTP {response.status_code}")
+        try:
+            data = response.json()
+        except ValueError as exc:
+            raise JlcError("GitHub 返回了无法识别的数据") from exc
+    finally:
+        response.close()
+
+    tag = str(data.get("tag_name") or "")
+    version = parse_version(tag)
+    if not version:
+        raise JlcError(f"无法识别版本号：{tag}")
+    assets = data.get("assets") or []
+    candidates = [item for item in assets if str(item.get("name", "")).lower().endswith(".exe")]
+    if not candidates:
+        raise JlcError("最新版本没有可下载的 exe 附件")
+    preferred = [item for item in candidates if re.search(r"win64\.exe$", str(item.get("name", "")), re.I)]
+    asset = (preferred or candidates)[0]
+
+    sha256 = None
+    digest = asset.get("digest")
+    if isinstance(digest, str) and digest.lower().startswith("sha256:"):
+        sha256 = digest.split(":", 1)[1].strip().lower()
+    if not sha256:
+        match = re.search(r"SHA256[:\s]+([0-9a-fA-F]{64})", data.get("body") or "")
+        if match:
+            sha256 = match.group(1).lower()
+
+    return ReleaseInfo(
+        version=version,
+        tag=tag,
+        title=str(data.get("name") or tag),
+        notes=str(data.get("body") or ""),
+        asset_name=str(asset.get("name") or "update.exe"),
+        asset_url=str(asset.get("browser_download_url") or ""),
+        asset_size=int(asset.get("size") or 0),
+        sha256=sha256,
+        page_url=str(data.get("html_url") or (REPO_URL + "/releases")),
+    )
+
+
+def download_release(info, target, on_progress=None, cancelled=None):
+    """下载更新包并校验大小 / SHA256；失败时删除临时文件。"""
+    cancelled = cancelled or threading.Event()
+    target = Path(target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    hasher = hashlib.sha256()
+    received = 0
+    try:
+        with requests.get(info.asset_url, stream=True, timeout=(CONNECT_TIMEOUT, 60),
+                          headers={"User-Agent": USER_AGENT}) as response:
+            if response.status_code >= 400:
+                raise JlcError(f"下载更新失败：HTTP {response.status_code}")
+            total = info.asset_size or int(response.headers.get("Content-Length") or 0)
+            with open(target, "wb") as stream:
+                for chunk in response.iter_content(DOWNLOAD_CHUNK):
+                    if cancelled.is_set():
+                        raise Cancelled()
+                    if not chunk:
+                        continue
+                    stream.write(chunk)
+                    hasher.update(chunk)
+                    received += len(chunk)
+                    if received > 200 * 1024 * 1024:
+                        raise JlcError("更新文件异常（超过 200 MB）")
+                    if on_progress is not None:
+                        on_progress(received, total)
+        if info.asset_size and received != info.asset_size:
+            raise JlcError(f"更新包大小不一致（{received}/{info.asset_size} 字节）")
+        if info.sha256 and hasher.hexdigest().lower() != info.sha256:
+            raise JlcError("更新包校验失败（SHA256 不匹配）")
+        return target
+    except requests.RequestException as exc:
+        raise JlcError(f"下载更新失败：{JlcClient._describe(exc)}") from exc
+    except Exception:
+        try:
+            target.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def apply_update(new_file):
+    """用新 exe 替换当前程序并启动新进程（仅支持打包后的 exe）。"""
+    new_file = Path(new_file)
+    if not getattr(sys, "frozen", False):
+        raise JlcError("源码运行模式不支持自动更新，请使用 git pull 更新。")
+    if not new_file.exists():
+        raise JlcError("更新文件不存在，请重新下载")
+    current = Path(sys.executable)
+    old = current.with_name(current.name + ".old")
+    try:
+        if old.exists():
+            old.unlink()
+    except OSError:
+        pass
+
+    try:
+        os.replace(current, old)  # Windows 允许重命名正在运行的 exe
+    except OSError as exc:
+        raise JlcError(f"无法替换程序文件（可能没有写入权限）：{exc}") from exc
+
+    try:
+        shutil.copy2(new_file, current)
+        if current.stat().st_size != new_file.stat().st_size:
+            raise OSError("新文件大小不一致")
+    except OSError as exc:
+        try:
+            if current.exists():
+                current.unlink()
+            os.replace(old, current)
+        except OSError:
+            pass
+        raise JlcError(f"写入新版本失败：{exc}") from exc
+
+    try:
+        subprocess.Popen([str(current)], close_fds=True)
+    except OSError as exc:
+        raise JlcError(f"新版本已就位，但启动失败：{exc}\n请手动运行：{current}") from exc
+    log_event("INFO", f"已更新到 {new_file.name} 并启动新进程")
+
+
+def cleanup_old_executable():
+    """启动时清理上次更新留下的 .old 文件。"""
+    if not getattr(sys, "frozen", False):
+        return
+    old = Path(sys.executable).with_name(Path(sys.executable).name + ".old")
+    try:
+        if old.exists():
+            old.unlink()
+    except OSError:
+        pass
+
+
+# =====================================================
 # 界面
 # =====================================================
 FONT = "Microsoft YaHei"
@@ -685,6 +887,12 @@ HELP_SECTIONS = (
         ("Esc     取消下载", "body"),
         ("F1      打开本说明", "body"),
     )),
+    ("自动更新", (
+        ("· 打包版每天首次启动会检查一次 GitHub Releases，有新版本会弹窗提示。", "body"),
+        ("· 也可以随时通过「帮助 → 检查更新…」手动检查。", "body"),
+        ("· 更新包会校验文件大小和 SHA256，下载完成后自动替换并重启。", "body"),
+        ("· 若程序安装在 Program Files 等无写入权限的目录，自动替换会失败，请从发布页手动下载。", "body"),
+    )),
     ("数据来源", (
         ("模型与元件数据来自 JLCEDA / EasyEDA 官方库，版权归嘉立创 EDA 所有。", "body"),
         ("本工具仅做本地便捷转存，请遵守官方库的使用条款。", "body"),
@@ -704,6 +912,13 @@ class JLC3DApp(tk.Tk):
         self.last_file = None
         self._alive = True
         self._progress_mode = "determinate"
+        self._update_checking = False
+        self._update_downloading = False
+        self._update_info = None
+        self._update_dialog = None
+        self._update_bar = None
+        self._update_status = None
+        self._update_cancel = threading.Event()
 
         self.title(f"嘉立创 3D 模型下载器  v{VERSION}")
         self._icon_image = None
@@ -724,6 +939,8 @@ class JLC3DApp(tk.Tk):
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.report_callback_exception = self._on_tk_error
         log_event("INFO", f"启动 {APP_NAME} {VERSION}，下载目录：{self.download_path}")
+        if getattr(sys, "frozen", False):
+            self.after(2500, self._auto_check_updates)
 
     # ---------- 布局 ----------
     def _center(self, width, height):
@@ -749,6 +966,7 @@ class JLC3DApp(tk.Tk):
         help_menu = tk.Menu(menu, tearoff=0)
         menu.add_cascade(label="帮助", menu=help_menu)
         help_menu.add_command(label="使用说明", accelerator="F1", command=self.show_help)
+        help_menu.add_command(label="检查更新…", command=lambda: self.check_updates(manual=True))
         help_menu.add_separator()
         help_menu.add_command(label="关于", command=self.show_about)
         help_menu.add_command(label="项目主页", command=lambda: webbrowser.open(REPO_URL))
@@ -936,6 +1154,20 @@ class JLC3DApp(tk.Tk):
                         self._on_cancelled()
                     elif kind == "error":
                         self._on_error(payload[0])
+                    elif kind == "update-available":
+                        self._on_update_available(payload[0])
+                    elif kind == "update-none":
+                        messagebox.showinfo("检查更新", f"当前已是最新版本 v{VERSION}。", parent=self)
+                    elif kind == "update-error":
+                        messagebox.showerror("检查更新", payload[0], parent=self)
+                    elif kind == "update-progress":
+                        self._show_update_progress(*payload)
+                    elif kind == "update-downloaded":
+                        self._on_update_downloaded(payload[0])
+                    elif kind == "update-failed":
+                        self._on_update_failed(payload[0])
+                    elif kind == "update-cancelled":
+                        self._on_update_cancelled()
                 except Exception as exc:  # 单个消息处理失败不影响后续刷新
                     log_event("ERROR", f"处理界面消息失败：{kind} {exc}",
                               exc_info=(type(exc), exc, exc.__traceback__))
@@ -1022,6 +1254,216 @@ class JLC3DApp(tk.Tk):
     def _on_tk_error(self, exc, value, tb):
         log_event("ERROR", "界面回调异常", exc_info=(exc, value, tb))
         self._append_log(f"内部错误：{value}", "err")
+
+    # ---------- 自动更新 ----------
+    def _auto_check_updates(self):
+        if not getattr(sys, "frozen", False):
+            return
+        state = load_update_state()
+        try:
+            last = float(state.get("last_check") or 0)
+        except (TypeError, ValueError):
+            last = 0
+        if time.time() - last < UPDATE_CHECK_INTERVAL:
+            return
+        self.check_updates(manual=False)
+
+    def check_updates(self, manual=False):
+        if self._update_checking or self._update_downloading:
+            return
+        self._update_checking = True
+        if manual:
+            self._append_log("正在检查更新…", "dim")
+        threading.Thread(target=self._check_update_worker, args=(manual,), daemon=True).start()
+
+    def _check_update_worker(self, manual):
+        try:
+            info = fetch_latest_release()
+            save_update_state(last_check=int(time.time()))
+            current = parse_version(VERSION)
+            if info is not None and current is not None and info.version > current:
+                self._post("update-available", info)
+            elif manual:
+                self._post("update-none")
+        except JlcError as exc:
+            log_event("WARNING", f"检查更新失败：{exc}")
+            if manual:
+                self._post("update-error", str(exc))
+        finally:
+            self._update_checking = False
+
+    def _on_update_available(self, info):
+        self._update_info = info
+        self._append_log(f"发现新版本 v{format_version(info.version)}", "ok")
+        self._show_update_dialog(info)
+
+    def _show_update_dialog(self, info):
+        window = tk.Toplevel(self)
+        window.title("发现新版本")
+        window.configure(bg=COLORS["card"])
+        window.transient(self)
+
+        header = tk.Frame(window, bg=COLORS["accent"])
+        header.pack(fill="x")
+        tk.Label(header, text=f"发现新版本  v{format_version(info.version)}", bg=COLORS["accent"],
+                 fg="#ffffff", font=(FONT, 14, "bold"), padx=18, pady=12).pack(side="left")
+
+        footer = tk.Frame(window, bg=COLORS["card"], padx=18, pady=10)
+        footer.pack(side="bottom", fill="x")
+        self._button(footer, "立即更新", lambda: self._begin_update(window), kind="primary").pack(side="right")
+        self._button(footer, "打开发布页", lambda: webbrowser.open(info.page_url),
+                     kind="ghost").pack(side="right", padx=(0, 8))
+        self._button(footer, "稍后", window.destroy, kind="ghost").pack(side="right", padx=(0, 8))
+
+        body = tk.Frame(window, bg=COLORS["card"], padx=18, pady=14)
+        body.pack(fill="both", expand=True)
+        tk.Label(body, text=f"当前版本：v{VERSION}      最新版本：v{format_version(info.version)}",
+                 bg=COLORS["card"], fg=COLORS["text"], font=(FONT, 10)).pack(anchor="w")
+        viewer = tk.Text(body, height=10, wrap="word", relief="flat", bg="#fbfcfd",
+                         fg=COLORS["text"], font=(FONT, 9), padx=8, pady=6,
+                         highlightthickness=1, highlightbackground=COLORS["border"])
+        notes = re.sub(r"^#{1,6}\s*", "", info.notes or "", flags=re.M)
+        viewer.insert("1.0", notes or "（该版本没有提供更新说明）")
+        viewer.config(state="disabled")
+        viewer.pack(fill="both", expand=True, pady=(10, 0))
+
+        self._center_window_on(window, 560, 430, self)
+
+    def _begin_update(self, window):
+        window.destroy()
+        self._start_update_download()
+
+    def _start_update_download(self):
+        info = self._update_info
+        if info is None or self._update_downloading:
+            return
+        self._update_downloading = True
+        self._update_cancel.clear()
+        try:
+            UPDATE_DIR.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            self._update_downloading = False
+            messagebox.showerror("更新失败", f"无法创建更新目录：{exc}", parent=self)
+            return
+        target = UPDATE_DIR / f"JLC3D-Downloader-{info.tag}.exe"
+        self._show_update_progress_dialog(info)
+        threading.Thread(target=self._update_download_worker, args=(info, target), daemon=True).start()
+
+    def _show_update_progress_dialog(self, info):
+        window = tk.Toplevel(self)
+        window.title("正在下载更新")
+        window.configure(bg=COLORS["card"])
+        window.transient(self)
+        window.resizable(False, False)
+        window.protocol("WM_DELETE_WINDOW", self._cancel_update)
+        self._update_dialog = window
+
+        tk.Label(window, text=f"正在下载 v{format_version(info.version)}…", bg=COLORS["card"],
+                 fg=COLORS["text"], font=(FONT, 11, "bold")).pack(anchor="w", padx=18, pady=(16, 8))
+        self._update_bar = ttk.Progressbar(window, style="Jlc.Horizontal.TProgressbar",
+                                           mode="determinate", maximum=100)
+        self._update_bar.pack(fill="x", padx=18)
+        self._update_status = tk.Label(window, text="连接中…", bg=COLORS["card"],
+                                       fg=COLORS["muted"], font=(FONT, 9))
+        self._update_status.pack(anchor="w", padx=18, pady=(6, 0))
+        self._button(window, "取消", self._cancel_update, kind="ghost").pack(anchor="e", padx=18, pady=(10, 12))
+        self._center_window_on(window, 460, 180, self)
+
+    def _update_download_worker(self, info, target):
+        started = time.time()
+        last = [0.0]
+
+        def on_progress(done, total):
+            now = time.time()
+            if now - last[0] >= 0.1:
+                last[0] = now
+                self._post("update-progress", done, total, now - started)
+
+        try:
+            path = download_release(info, target, on_progress, self._update_cancel)
+            self._post("update-downloaded", str(path))
+        except Cancelled:
+            self._post("update-cancelled")
+        except JlcError as exc:
+            self._post("update-failed", str(exc))
+        except Exception as exc:
+            log_event("ERROR", "下载更新异常", exc_info=(type(exc), exc, exc.__traceback__))
+            self._post("update-failed", f"更新失败：{exc}")
+
+    def _show_update_progress(self, done, total, elapsed):
+        bar = self._update_bar
+        if bar is None:
+            return
+        try:
+            if total:
+                bar["value"] = min(100.0, done * 100.0 / total)
+                speed = done / elapsed if elapsed > 0.05 else 0
+                self._update_status.config(
+                    text=f"{done * 100 / total:5.1f}%  {format_size(done)}/{format_size(total)}  "
+                         f"{format_size(speed)}/s")
+            else:
+                self._update_status.config(text=f"已下载 {format_size(done)}")
+        except tk.TclError:
+            pass
+
+    def _cancel_update(self):
+        if self._update_downloading:
+            self._update_cancel.set()
+            if self._update_status is not None:
+                try:
+                    self._update_status.config(text="正在取消…")
+                except tk.TclError:
+                    pass
+
+    def _close_update_dialog(self):
+        window, self._update_dialog = self._update_dialog, None
+        self._update_bar = None
+        self._update_status = None
+        if window is not None:
+            try:
+                window.destroy()
+            except tk.TclError:
+                pass
+
+    def _on_update_downloaded(self, path):
+        self._close_update_dialog()
+        self._update_downloading = False
+        if not messagebox.askyesno("更新已下载", "新版本已下载完成，是否立即重启并完成更新？", parent=self):
+            try:
+                Path(path).unlink()
+            except OSError:
+                pass
+            self._append_log("已取消本次更新", "warn")
+            return
+        try:
+            apply_update(Path(path))
+        except JlcError as exc:
+            log_event("ERROR", f"应用更新失败：{exc}")
+            page = self._update_info.page_url if self._update_info else REPO_URL + "/releases"
+            messagebox.showerror("更新失败", f"{exc}\n\n可手动下载最新版：\n{page}", parent=self)
+            return
+        try:
+            Path(path).unlink()
+        except OSError:
+            pass
+        self._append_log("正在重启以完成更新…", "ok")
+        self._alive = False
+        try:
+            self.destroy()
+        except tk.TclError:
+            pass
+        os._exit(0)
+
+    def _on_update_failed(self, message):
+        self._close_update_dialog()
+        self._update_downloading = False
+        log_event("WARNING", f"更新失败：{message}")
+        messagebox.showerror("更新失败", message, parent=self)
+
+    def _on_update_cancelled(self):
+        self._close_update_dialog()
+        self._update_downloading = False
+        self._append_log("已取消更新", "warn")
 
     # ---------- 下载 ----------
     def start_download(self):
@@ -1241,6 +1683,10 @@ class JLC3DApp(tk.Tk):
             if not messagebox.askyesno("正在下载", "下载还没完成，确定要退出吗？", parent=self):
                 return
             self.cancel_event.set()
+        if self._update_downloading:
+            if not messagebox.askyesno("正在下载更新", "更新还没下载完，确定要退出吗？", parent=self):
+                return
+            self._update_cancel.set()
         self._alive = False
         try:
             self.destroy()
@@ -1276,6 +1722,7 @@ def run_selftest(code="C8734"):
 
 
 def main():
+    cleanup_old_executable()
     if len(sys.argv) > 1 and sys.argv[1] == "--selftest":
         code = sys.argv[2] if len(sys.argv) > 2 else "C8734"
         return run_selftest(code)

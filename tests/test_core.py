@@ -156,5 +156,22 @@ class SettingsTests(unittest.TestCase):
                 self.assertEqual(app.load_settings()["download_path"], str(tmp / "other"))
 
 
+class UpdateTests(unittest.TestCase):
+    def test_parse_version(self):
+        self.assertEqual(app.parse_version("v2.1.1"), (2, 1, 1))
+        self.assertEqual(app.parse_version("JLC3D-Downloader v10.0.3"), (10, 0, 3))
+        self.assertIsNone(app.parse_version("nightly"))
+
+    def test_format_version(self):
+        self.assertEqual(app.format_version((2, 1, 1)), "2.1.1")
+
+    def test_update_state_roundtrip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_file = Path(tmp) / "update.json"
+            with mock.patch.object(app, "UPDATE_STATE_FILE", state_file):
+                app.save_update_state(last_check=123456)
+                self.assertEqual(app.load_update_state()["last_check"], 123456)
+
+
 if __name__ == "__main__":
     unittest.main()
