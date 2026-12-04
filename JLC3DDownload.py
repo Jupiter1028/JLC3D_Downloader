@@ -50,7 +50,7 @@ except ImportError:  # 缺少依赖时由 main() 给出友好提示
 # 常量
 # =====================================================
 APP_NAME = "JLC3D-Downloader"
-VERSION = "2.2.0"
+VERSION = "2.2.1"
 REPO_URL = "https://github.com/Jupiter1028/JLC3D_Downloader"
 AUTHOR = "Jupiter"
 
@@ -676,6 +676,15 @@ def save_update_state(**values):
         log_event("WARNING", f"写入更新状态失败：{exc}")
 
 
+def should_notify_update(info, current, state, manual):
+    """自动检查时跳过用户标记过的版本；手动检查始终提示。"""
+    if info is None or current is None or info.version <= current:
+        return False
+    if manual:
+        return True
+    return str(state.get("skipped_version") or "") != info.tag
+
+
 def fetch_latest_release():
     """读取 GitHub 最新 Release；没有发布时返回 None。"""
     if requests is None:
@@ -889,8 +898,10 @@ HELP_SECTIONS = (
     )),
     ("自动更新", (
         ("· 打包版每天首次启动会检查一次 GitHub Releases，有新版本会弹窗提示。", "body"),
-        ("· 也可以随时通过「帮助 → 检查更新…」手动检查。", "body"),
+        ("· 也可以随时点击菜单栏的「检查更新」手动检查。", "body"),
+        ("· 弹窗中可选择「跳过此版本」：该版本不再自动提示，手动检查仍会显示。", "body"),
         ("· 更新包会校验文件大小和 SHA256，下载完成后自动替换并重启。", "body"),
+        ("· 更新完成后会自动打开发布说明页面。", "body"),
         ("· 若程序安装在 Program Files 等无写入权限的目录，自动替换会失败，请从发布页手动下载。", "body"),
     )),
     ("数据来源", (
@@ -938,6 +949,7 @@ class JLC3DApp(tk.Tk):
         self.bind("<Escape>", lambda event: self.cancel_download())
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.report_callback_exception = self._on_tk_error
+        self.after(1200, self._open_pending_notes)
         log_event("INFO", f"启动 {APP_NAME} {VERSION}，下载目录：{self.download_path}")
         if getattr(sys, "frozen", False):
             self.after(2500, self._auto_check_updates)
@@ -951,7 +963,7 @@ class JLC3DApp(tk.Tk):
         self.geometry(f"{width}x{height}+{x}+{y}")
 
     def _build_menu(self):
-        menu = tk.Menu(self)
+        menu = tk.Menu(self, tearoff=0)
         self.config(menu=menu)
 
         file_menu = tk.Menu(menu, tearoff=0)
@@ -966,10 +978,11 @@ class JLC3DApp(tk.Tk):
         help_menu = tk.Menu(menu, tearoff=0)
         menu.add_cascade(label="帮助", menu=help_menu)
         help_menu.add_command(label="使用说明", accelerator="F1", command=self.show_help)
-        help_menu.add_command(label="检查更新…", command=lambda: self.check_updates(manual=True))
         help_menu.add_separator()
         help_menu.add_command(label="关于", command=self.show_about)
         help_menu.add_command(label="项目主页", command=lambda: webbrowser.open(REPO_URL))
+
+        menu.add_command(label="检查更新", command=lambda: self.check_updates(manual=True))
 
     # ---------- 主题与通用控件 ----------
     def _init_styles(self):
@@ -1268,6 +1281,19 @@ class JLC3DApp(tk.Tk):
             return
         self.check_updates(manual=False)
 
+    def _open_pending_notes(self):
+        """更新并重启后，自动打开发布说明页面。"""
+        state = load_update_state()
+        url = str(state.get("pending_notes_url") or "")
+        if not url.startswith(("https://", "http://")):
+            return
+        save_update_state(pending_notes_url="")
+        self._append_log("更新完成，正在打开发布说明…", "ok")
+        try:
+            webbrowser.open(url)
+        except Exception:
+            log_event("WARNING", "打开发布说明失败")
+
     def check_updates(self, manual=False):
         if self._update_checking or self._update_downloading:
             return
@@ -1281,7 +1307,7 @@ class JLC3DApp(tk.Tk):
             info = fetch_latest_release()
             save_update_state(last_check=int(time.time()))
             current = parse_version(VERSION)
-            if info is not None and current is not None and info.version > current:
+            if should_notify_update(info, current, load_update_state(), manual):
                 self._post("update-available", info)
             elif manual:
                 self._post("update-none")
@@ -1313,6 +1339,8 @@ class JLC3DApp(tk.Tk):
         self._button(footer, "立即更新", lambda: self._begin_update(window), kind="primary").pack(side="right")
         self._button(footer, "打开发布页", lambda: webbrowser.open(info.page_url),
                      kind="ghost").pack(side="right", padx=(0, 8))
+        self._button(footer, "跳过此版本", lambda: self._skip_version(window, info),
+                     kind="ghost").pack(side="right", padx=(0, 8))
         self._button(footer, "稍后", window.destroy, kind="ghost").pack(side="right", padx=(0, 8))
 
         body = tk.Frame(window, bg=COLORS["card"], padx=18, pady=14)
@@ -1332,6 +1360,11 @@ class JLC3DApp(tk.Tk):
     def _begin_update(self, window):
         window.destroy()
         self._start_update_download()
+
+    def _skip_version(self, window, info):
+        save_update_state(skipped_version=info.tag)
+        window.destroy()
+        self._append_log(f"已跳过版本 {info.tag}，之后有新版本仍会提醒", "dim")
 
     def _start_update_download(self):
         info = self._update_info
@@ -1435,11 +1468,14 @@ class JLC3DApp(tk.Tk):
                 pass
             self._append_log("已取消本次更新", "warn")
             return
+        page = self._update_info.page_url if self._update_info else REPO_URL + "/releases"
+        # 新进程启动后会读取这个标记并打开发布说明；失败时再清掉
+        save_update_state(pending_notes_url=page, skipped_version="")
         try:
             apply_update(Path(path))
         except JlcError as exc:
+            save_update_state(pending_notes_url="")
             log_event("ERROR", f"应用更新失败：{exc}")
-            page = self._update_info.page_url if self._update_info else REPO_URL + "/releases"
             messagebox.showerror("更新失败", f"{exc}\n\n可手动下载最新版：\n{page}", parent=self)
             return
         try:

@@ -172,6 +172,24 @@ class UpdateTests(unittest.TestCase):
                 app.save_update_state(last_check=123456)
                 self.assertEqual(app.load_update_state()["last_check"], 123456)
 
+    def test_skip_version_only_affects_automatic_checks(self):
+        info = app.ReleaseInfo(version=(2, 2, 1), tag="v2.2.1", title="", notes="",
+                               asset_name="", asset_url="", asset_size=0, sha256=None, page_url="")
+        current = (2, 2, 0)
+        skipped = {"skipped_version": "v2.2.1"}
+        self.assertFalse(app.should_notify_update(info, current, skipped, manual=False))
+        self.assertTrue(app.should_notify_update(info, current, skipped, manual=True))
+        self.assertTrue(app.should_notify_update(info, current, {}, manual=False))
+
+    def test_no_notification_for_same_or_older(self):
+        current = (2, 2, 1)
+        same = app.ReleaseInfo(version=(2, 2, 1), tag="v2.2.1", title="", notes="",
+                               asset_name="", asset_url="", asset_size=0, sha256=None, page_url="")
+        older = app.ReleaseInfo(version=(2, 2, 0), tag="v2.2.0", title="", notes="",
+                                asset_name="", asset_url="", asset_size=0, sha256=None, page_url="")
+        self.assertFalse(app.should_notify_update(same, current, {}, manual=True))
+        self.assertFalse(app.should_notify_update(older, current, {}, manual=True))
+
 
 if __name__ == "__main__":
     unittest.main()
